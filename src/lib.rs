@@ -1,0 +1,23 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+// SPDX-FileCopyrightText: 2026 Kevin Monaghan
+// SPDX-License-Identifier: MIT-0
+
+#![doc = include_str!("../README.md")]
+
+pub mod advanced_trading;
+pub mod core_trading;
+pub use core_trading::{coinm, convert, margin, options, spot, usdm, wallet};
+mod core;
+
+pub use core::{
+    AccountKey, AccountUsage, BudgetLimits, Budgets, ExitReserve, HoldCause, HoldControl,
+    HoldEvent, HoldObserver, HoldSnapshot, HoldToken, LimitSource, PoolEnvironment, PoolKey,
+    PoolUsage, VenuePool, WeightPools, WindowUsage,
+};
+pub use core::{
+    Asset, ClientOrderId, Clock, Credentials, Error, OperationLeg, Outcome, PartialOperation,
+    RateEvidence, RequestAdmission, RequestId, RequestReceipt, Response, ResponseMeta,
+    SensitiveString, Signer, StreamControl, Symbol, SystemClock, TimeUnit, TransportFailure,
+    VenueFailure, VenueMessage,
+};
+pub use rust_decimal::Decimal;

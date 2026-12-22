@@ -1,0 +1,372 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+// SPDX-FileCopyrightText: 2026 Kevin Monaghan
+// SPDX-License-Identifier: MIT-0
+
+use super::{Cost, Error};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::{borrow::Cow, collections::BTreeMap};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Security {
+    Public,
+    Key,
+    Signed,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Operation {
+    pub name: &'static str,
+    pub path: &'static str,
+    pub method: &'static str,
+    pub security: Security,
+    pub mutation: bool,
+    pub weight: u64,
+    /// Documented per-second request cap for the rare endpoint whose provider
+    /// page annotates one (for example Wallet `withdrawHistory`); admission
+    /// derives its bucket from this pinned fact instead of a local constant.
+    pub requests_per_second: Option<u64>,
+    /// Additional documented per-IP minute request cap, independent of UID weight.
+    pub requests_per_minute: Option<u64>,
+    pub success_weight: Option<u64>,
+    pub partial: Option<fn(u16, &Value) -> Option<super::error::PartialOperation>>,
+    pub definitive: fn(u16, &Value) -> bool,
+    pub validate_time: fn(&BTreeMap<String, Value>, u64) -> Result<(), Error>,
+}
+
+pub(crate) trait Request: Serialize + Send + Sync {
+    type Response: DeserializeOwned + Send + 'static;
+    const OP: Operation;
+    /// Only explicit provider no-data contracts permit a successful empty body.
+    const EMPTY_RESPONSE: bool = false;
+    /// Only a documented absence contract maps an empty successful body to null.
+    const EMPTY_RESPONSE_NULL: bool = false;
+    /// A product-documented unsuccessful envelope, including one carried by HTTP 200.
+    fn response_failed(_value: &Value) -> bool {
+        false
+    }
+    /// Standalone builder validation; dispatch supplies its existing snapshot instead.
+    fn validate(&self) -> Result<(), Error> {
+        self.validate_with_parameters(&parameters(self)?)
+    }
+    fn validate_with_parameters(&self, params: &BTreeMap<String, Value>) -> Result<(), Error>;
+    fn validate_authority(&self, _now: u64) -> Result<(), Error> {
+        Ok(())
+    }
+    fn validate_authority_with_parameters(
+        &self,
+        _params: &BTreeMap<String, Value>,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.validate_authority(now)
+    }
+    fn cost_with_parameters(&self, params: &BTreeMap<String, Value>) -> Result<Cost, Error>;
+}
+
+/// A read an exit makes to learn what it must cancel or close.
+///
+/// Only a product's explicit `_for_exit` method sends one through
+/// [`super::HttpClient::execute_exit_read`], which admits it as cancellations
+/// and reducing orders are. The ordinary method for the same request never does.
+pub(crate) trait ExitRead: Request {}
+
+/// A native account or startup-metadata read selected by an explicit recovery method.
+///
+/// Implementations form a closed, product-authored set. The ordinary method
+/// for the same request retains its ordinary admission class.
+pub(crate) trait RecoveryRead: Request {}
+
+/// A closed set of account-event stream lifecycle controls.
+///
+/// These may mutate a subscription or listen key, but never financial state.
+/// Their native mutation evidence and request costs remain unchanged.
+pub(crate) trait ReadStreamControl: Request {}
+
+/// A closed set of native position-mode changes explicitly admitted from reserve.
+pub(crate) trait PositionModeControl: Request {}
+
+pub(crate) fn parameters<T: Serialize + ?Sized>(
+    request: &T,
+) -> Result<BTreeMap<String, Value>, Error> {
+    let value = serde_json::to_value(request).map_err(|_| Error::Validation("request encoding"))?;
+    let Value::Object(map) = value else {
+        return Err(Error::Validation("request must be an object"));
+    };
+    Ok(map.into_iter().filter(|(_, v)| !v.is_null()).collect())
+}
+
+pub(crate) fn order_ids(p: &BTreeMap<String, Value>) -> BTreeMap<String, String> {
+    fn collect(path: &str, value: &Value, ids: &mut BTreeMap<String, String>) {
+        match value {
+            Value::Object(object) => {
+                for (key, value) in object {
+                    let path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    collect(&path, value, ids);
+                }
+            }
+            Value::Array(array) => {
+                for (index, value) in array.iter().enumerate() {
+                    collect(&format!("{path}[{index}]"), value, ids);
+                }
+            }
+            Value::String(id) => {
+                let field = path.rsplit('.').next().unwrap_or(path);
+                if field.ends_with("ClientOrderId")
+                    || field.ends_with("ClientAlgoId")
+                    || field == "clientAlgoId"
+                    || field.ends_with("ClientStrategyId")
+                    || matches!(field, "algoId" | "strategyId" | "issuerRequestId")
+                    || field == "withdrawOrderId"
+                    || field == "clientId"
+                    || field == "clientOrderId"
+                    || field.starts_with("clientOrderIds[")
+                    || field == "blockOrderMatchingKey"
+                    || field == "quoteId"
+                    || field == "orderId"
+                    || field.starts_with("orderIds[")
+                    || field.starts_with("origClientOrderIdList[")
+                {
+                    ids.insert(path.to_owned(), id.clone());
+                }
+            }
+            Value::Number(id)
+                if path.rsplit('.').next().is_some_and(|field| {
+                    matches!(field, "orderId" | "algoId" | "strategyId")
+                        || field.starts_with("orderIds[")
+                }) =>
+            {
+                ids.insert(path.to_owned(), id.to_string());
+            }
+            _ => (),
+        }
+    }
+    let mut ids = BTreeMap::new();
+    for (key, value) in p {
+        collect(key, value, &mut ids);
+    }
+    ids
+}
+
+pub(crate) fn text(value: &Value) -> Result<Cow<'_, str>, Error> {
+    match value {
+        Value::String(s) => Ok(Cow::Borrowed(s)),
+        _ => serde_json::to_string(value)
+            .map(Cow::Owned)
+            .map_err(|_| Error::Validation("parameter encoding")),
+    }
+}
+
+pub(crate) fn encode(params: &BTreeMap<String, Value>) -> Result<String, Error> {
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    for (name, value) in params {
+        form.append_pair(name, &text(value)?);
+    }
+    Ok(form.finish())
+}
+
+fn exact_decimal(value: &Value) -> Result<rust_decimal::Decimal, Error> {
+    super::wire::parse_decimal(value).map_err(|_| Error::Validation("decimal parameter"))
+}
+
+pub(crate) fn validate_parameters(
+    p: &BTreeMap<String, Value>,
+    required: &[&str],
+    enums: &[(&str, &[&str])],
+    bounds: &[(&str, i64, i64)],
+) -> Result<(), Error> {
+    for name in required {
+        if !p.contains_key(*name) {
+            return Err(Error::Validation("required request parameter"));
+        }
+    }
+    for (name, choices) in enums {
+        if let Some(value) = p.get(*name) {
+            let value = text(value)?;
+            if !choices.contains(&value.as_ref()) {
+                return Err(Error::Validation("request enum"));
+            }
+        }
+    }
+    for (name, min, max) in bounds {
+        if let Some(value) = p.get(*name) {
+            let value = text(value)?
+                .parse::<i64>()
+                .map_err(|_| Error::Validation("integer parameter"))?;
+            if value < *min || value > *max {
+                return Err(Error::Validation("integer range"));
+            }
+        }
+    }
+    if let Some(value) = p.get("recvWindow") {
+        let n = exact_decimal(value).map_err(|_| Error::Validation("recvWindow"))?;
+        if n <= rust_decimal::Decimal::ZERO
+            || n > rust_decimal::Decimal::new(60_000, 0)
+            || n.scale() > 3
+        {
+            return Err(Error::Validation("recvWindow"));
+        }
+    }
+    for name in [
+        "quantity",
+        "price",
+        "triggerPrice",
+        "stopPrice",
+        "activationPrice",
+        "activatePrice",
+        "callbackRate",
+        "fromAmount",
+        "toAmount",
+        "amount",
+    ] {
+        if let Some(value) = p.get(name) {
+            let value = exact_decimal(value)?;
+            // Price filters belong to the venue; no fixed sign floor is inferred.
+            // https://github.com/binance/binance-spot-api-docs/blob/master/filters.md#price_filter
+            if !matches!(
+                name,
+                "price" | "triggerPrice" | "stopPrice" | "activationPrice" | "activatePrice"
+            ) && value <= rust_decimal::Decimal::ZERO
+            {
+                return Err(Error::Validation("positive financial magnitude"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn precision_overflow_financial_strings_are_refused_without_rounding() {
+        for name in [
+            "price",
+            "triggerPrice",
+            "stopPrice",
+            "activationPrice",
+            "activatePrice",
+            "quantity",
+            "amount",
+            "fromAmount",
+            "toAmount",
+            "callbackRate",
+        ] {
+            for value in [
+                "0.00000000000000000000000000001",
+                "1.00000000000000000000000000001",
+                "-1.00000000000000000000000000001",
+                "1e-29",
+                "1.00000000000000000000000000001e0",
+            ] {
+                let parameters = BTreeMap::from([(name.into(), serde_json::json!(value))]);
+                assert!(
+                    validate_parameters(&parameters, &[], &[], &[]).is_err(),
+                    "{name}={value}"
+                );
+                assert_eq!(parameters[name], serde_json::json!(value));
+            }
+        }
+    }
+
+    #[test]
+    fn representable_scientific_prices_preserve_original_parameter_evidence() {
+        for value in ["0e0", "-1.25e0", "1e-28", "1.25e3"] {
+            let parameters = BTreeMap::from([("price".into(), serde_json::json!(value))]);
+            assert!(validate_parameters(&parameters, &[], &[], &[]).is_ok());
+            assert_eq!(parameters["price"], serde_json::json!(value));
+        }
+    }
+
+    #[test]
+    fn decimal_prices_have_no_invented_floor_but_magnitudes_stay_positive() {
+        for name in [
+            "price",
+            "triggerPrice",
+            "stopPrice",
+            "activationPrice",
+            "activatePrice",
+        ] {
+            for value in ["0", "-1.25"] {
+                let p = BTreeMap::from([(name.into(), serde_json::json!(value))]);
+                assert!(
+                    validate_parameters(&p, &[], &[], &[]).is_ok(),
+                    "{name}={value}"
+                );
+            }
+            for value in ["NaN", "", "private-invalid"] {
+                let p = BTreeMap::from([(name.into(), serde_json::json!(value))]);
+                assert!(validate_parameters(&p, &[], &[], &[]).is_err());
+            }
+        }
+        for name in [
+            "quantity",
+            "amount",
+            "fromAmount",
+            "toAmount",
+            "callbackRate",
+        ] {
+            for value in ["0", "-1.25"] {
+                let p = BTreeMap::from([(name.into(), serde_json::json!(value))]);
+                assert!(validate_parameters(&p, &[], &[], &[]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn reconciliation_ids_include_nested_orders_and_cancellation_lists() {
+        let p = BTreeMap::from([
+            (
+                "batchOrders".into(),
+                serde_json::json!([{ "newClientOrderId":"a" }, { "origClientOrderId":"b" }]),
+            ),
+            (
+                "origClientOrderIdList".into(),
+                serde_json::json!(["c", "d"]),
+            ),
+            ("apiKey".into(), serde_json::json!("synthetic-secret")),
+        ]);
+        assert_eq!(
+            order_ids(&p),
+            BTreeMap::from([
+                ("batchOrders[0].newClientOrderId".into(), "a".into()),
+                ("batchOrders[1].origClientOrderId".into(), "b".into()),
+                ("origClientOrderIdList[0]".into(), "c".into()),
+                ("origClientOrderIdList[1]".into(), "d".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn options_reconciliation_preserves_native_client_ids_and_cancel_lists() {
+        let p = BTreeMap::from([
+            ("clientOrderId".into(), serde_json::json!("options-caller")),
+            (
+                "clientOrderIds".into(),
+                serde_json::json!(["first", "second"]),
+            ),
+            (
+                "blockOrderMatchingKey".into(),
+                serde_json::json!("matching-key"),
+            ),
+            (
+                "orderIds".into(),
+                serde_json::json!([9_007_199_254_740_993_i64, "0007"]),
+            ),
+        ]);
+        assert_eq!(
+            order_ids(&p),
+            BTreeMap::from([
+                ("clientOrderId".into(), "options-caller".into()),
+                ("clientOrderIds[0]".into(), "first".into()),
+                ("clientOrderIds[1]".into(), "second".into()),
+                ("blockOrderMatchingKey".into(), "matching-key".into()),
+                ("orderIds[0]".into(), "9007199254740993".into()),
+                ("orderIds[1]".into(), "0007".into()),
+            ])
+        );
+    }
+}

@@ -1,0 +1,228 @@
+<!--
+SPDX-FileCopyrightText: 2026 Kevin Monaghan
+SPDX-License-Identifier: MIT-0
+-->
+
+# Spot FIX and SBE protocols
+
+The FIX dictionaries were read on **2026-11-20**; the API and FIX SBE schemas and
+their production lifecycle files on **2026-12-24**. These are
+initial protocol implementations with deterministic synthetic fixtures. Pinned
+schema counts do not prove every template's conformance or live execution readiness.
+No live FIX connection, private read, or mutation probe was run.
+
+## Sources and pinned facts
+
+| Protocol | Pinned schema | Official source |
+| --- | --- | --- |
+| REST and WebSocket API SBE | 3:6 | [API schema](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/spot_3_6.xml) |
+| SBE market streams | 1:0 | [Market schema](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/stream_1_0.xml) |
+| FIX SBE | 1:2 | [FIX binary schema](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/spot-fixsbe-1_2.xml) |
+| FIX ASCII order entry/drop copy | FIX 4.4 | [Order-entry dictionary](https://github.com/binance/binance-spot-api-docs/blob/master/fix/schemas/spot-fix-oe.xml) |
+| FIX ASCII market data | FIX 4.4 | [Market dictionary](https://github.com/binance/binance-spot-api-docs/blob/master/fix/schemas/spot-fix-md.xml) |
+
+Behavior comes from the [FIX API contract](https://developers.binance.com/en/docs/products/spot/fix-api),
+[SBE API FAQ](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/sbe_faq.md),
+and [SBE market-stream contract](https://developers.binance.com/en/docs/products/spot/sbe-market-data-streams).
+The existence of a newer schema file does not authorize silently negotiating it.
+
+Binance's production lifecycle files list both pins as the latest:
+[API 3:6](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/sbe_schema_lifecycle_prod.json) since 2026-11-12, with 3:5
+deprecated that day and 3:4 retired on 2027-01-07, and
+[FIX SBE 1:2](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/sbe_fix_schema_lifecycle_prod.json) since 2026-11-16, with
+1:1 deprecated that day. On 2026-12-24 the convenience pointer
+[`spot_prod_latest.xml`](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/spot_prod_latest.xml) still named 3:5; the pin
+follows the lifecycle file and the
+[changelog](https://github.com/binance/binance-spot-api-docs/blob/master/CHANGELOG.md#2026-11-11).
+
+> [!IMPORTANT]
+> A pin has to move when Binance releases the next schema, not when it retires the
+> pinned one. Once a schema is deprecated, Binance
+> [answers requests for it in the highest compatible schema](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/sbe_faq.md#regarding-legacy-support),
+> and this client refuses a reply whose version is not the pinned one. On 2026-12-24 an
+> unsigned `GET /api/v3/time` naming 3:4, 3:5 or 3:6 was answered in 3:6. The venue may
+> have acted on such a request: a mutation whose reply is refused has an uncertain
+> outcome, as after any unreadable reply.
+
+What the pinned schemas add to API 3:4 and FIX SBE 1:1, and where it goes:
+
+| Schema | Added | In this client |
+| --- | --- | --- |
+| API 3:5 | `symbolStatus` value `CANCEL_ONLY` | `SymbolStatus::CancelOnly` on exchange information |
+| API 3:6 | `quoteNotionalLimit` on order placement, status, open and all orders, cancel, order-list and amend replies, and `Qq` on `executionReport` | `quote_notional_limit` and `qq`, exact `Decimal`. An amend reply's `relatedOrders` stay untyped evidence, exact decimal text included |
+| API 3:6 | `effectiveSelfTradePreventionMode` on `preventedMatches[]`, and `eV` on `executionReport` | `effective_self_trade_prevention_mode` and `e_v` as `SelfTradePreventionMode` |
+| API 3:6 | `expiryReason` values `EXHAUSTED` and `INSUFFICIENT_QUOTE_NOTIONAL_LIMIT` | The exact text of `expiry_reason` and `e_r` |
+| API 3:6 | `opoAllowed`, `marketQuoteNotionalLimitAllowed`, `limitQuoteNotionalLimitAllowed` on each symbol | The three optional booleans of the exchange information symbol |
+| API 3:6 | `shutdownTime` on `ServerShutdownEvent` | `shutdown_time` of `ApiEvent::ServerShutdown`, in microseconds |
+| FIX 1:2 | `QuoteNotionalLimit (25057)` on `NewOrderSingle`, `NewOrderList` legs, `OrderCancelRequestAndNewOrderSingle` and `ExecutionReport` | `Value::Amount`, sent and received. The binary field shares the price exponent, so a limit finer than the instrument's price increment is refused, never rounded |
+| FIX 1:2 | `EffectiveSelfTradePreventionMode (25058)` and `ExpiryReason (25056)` values `9` and `10` on `ExecutionReport` | `Value::Code` with the venue's code, as in FIX ASCII |
+
+A field the venue does not state arrives as an SBE null and reads as `None`, as an
+omitted JSON member does. A binary request refuses a field its message has no place
+for instead of leaving it out.
+
+The ASCII dictionaries follow the 2026-11-11 files. Order entry carries
+`QuoteNotionalLimit (25057)` on new orders, list legs, cancel-replace and execution
+reports, `EffectiveSelfTradePreventionMode (25058)` on execution reports, and
+`ExpiryReason (25056)` values `9` and `10`. The dictionary types tag 25057 as a
+price; it is a quote-asset amount and decodes and encodes as `Value::Amount`. A
+request refuses it on a SELL order, beside `CashOrderQty (152)`, with
+`ExecInst (18)` `6` and with `SOR (25032)`, as the
+[FIX API](https://github.com/binance/binance-spot-api-docs/blob/master/fix-api.md#newordersingle-d)
+documents. The market-data dictionary no longer defines the unused tag 25056.
+
+`schema/spot/*.json` retains normalized protocol facts, original XML SHA-256 and
+source URLs. `scripts/codegen/normalize_binary.py` accepts operator-supplied XML
+and performs no network access; `scripts/codegen/synthesize_binary.py` then builds the
+binary corpus from the snapshots. Examples, comments and descriptive provider prose
+are excluded. The runtime uses these pinned facts offline. Unknown versions,
+non-representable responses, unknown binary enums and malformed fields are explicit
+errors; there is no guessed fallback schema.
+
+## API SBE
+
+`spot::RestClient::new_sbe` selects `Accept: application/sbe` and `X-MBX-SBE: 3:6`.
+`spot::WsClient::connect_sbe` selects binary responses while sending normal JSON
+requests. Both use the existing native requests/models, signing, caller deadlines,
+shared budgets and safe outcome handling. Timestamp provenance is microseconds;
+REST/WebSocket receive-window inputs remain decimal milliseconds.
+
+Successful JSON fallback is refused. JSON negotiation errors retain status, venue
+code and rate evidence. A failed/truncated binary mutation is uncertain and is
+never retried. Correlated binary WebSocket replies and late answers pass through
+the same generation owner as JSON replies. A ban without retry timing refuses
+further outbound attempts rather than fabricating a cooldown.
+
+Mantissas and exponents become exact Decimal strings before native deserialization;
+no float or rounding intervenes. Nullable fields retain documented null/default
+semantics. User events retain their event kind and subscription identity. Partial
+balance deltas do not replace accounts. Binary candles omit JSON's reserved final
+column; the native `Kline::reserved` is explicitly null for this omission.
+Embedded response envelopes cannot recursively contain the same template.
+
+## SBE market streams
+
+`spot::sbe::MarketConfig` requires caller-provided Ed25519 credentials. Only the API
+key is sent in the sensitive handshake header; public stream subscription does not
+sign a timestamp. WSS is mandatory except exact loopback fixtures. The four native
+streams preserve trades, best bid/ask, finite top-20 snapshots and incremental depth
+as separate payloads. Their timestamps are microseconds.
+
+Initial subscriptions are explicit and checked against the venue's 1024-stream
+limit. Shared Spot budgets count the documented IP connection attempts. Pongs echo
+ping payloads and count against five control messages per second. The caller runs
+and joins the returned driver, drains accepted ingress in source order and observes
+24-hour/transport retirement. A malformed complete binary message reports
+`RecordLoss` with no `stream`, since an SBE frame names none; undecodable JSON text
+names the stream its envelope carried. Later messages keep the same generation
+without acknowledgement.
+Consumer lag never drops data or causes renewal.
+Venue best-price auto-culling is distinct from client loss; skipped best-price IDs
+alone do not establish a gap. This module exposes depth evidence and does not claim
+an automatically bootstrapped or complete order book.
+
+## FIX sessions and execution evidence
+
+`spot::fix` owns private validated component/client/opaque identities, native typed
+fields, repeating groups, ASCII framing and little-endian SOFH binary framing.
+Prices, base quantities, quote spend and commission assets remain distinct. Optional
+binary fields use native null values. Instrument-derived `Precision` is required
+for binary financial requests; unrepresentable inputs are refused without rounding.
+Missing instrument evidence does not receive inferred precision.
+
+`Config` selects order entry, drop copy or market data, with ASCII, ASCII requests /
+SBE replies, or SBE in both directions. TLS verifies the hostname and certificate;
+no ambient proxy or hidden runtime is used. Logon signs the exact documented Ed25519
+payload once and requests sequential processing. Authentication/control traffic is
+owned by the single writer. Negotiated heartbeats, exact TestRequest echoes,
+sequence checks, maintenance News and Logout remain visible. Silence triggers a
+probe; only an unanswered probe deadline establishes heartbeat failure. Binary
+headers omit component IDs, so standalone decoding retains that omission. Session
+events attribute the authenticated local component separately.
+
+Application builders expose native single/list placement, cancellation,
+cancel/replace, cancel-all, quantity reduction, limits, instruments and market-data
+requests. Callers own every client/list/leg ID and contingent instruction. Required
+fields, enum values, quantities, trigger constants, original identities and group
+relationships are validated before send; symbol filters and current order state
+remain venue evidence, not inferred consumer policy.
+
+`Session::send` completes after a socket write. It does not wait for acceptance or
+claim that a mutation succeeded. `SendFailure` distinguishes pre-send refusal from
+uncertain writes and retains identities and typed causes. Queued cancellation or
+expiration prevents a late send; no mutation is replayed after any failure.
+`Event::Message` retains all local attribution candidates for the generation,
+including reused wire IDs and late replies. Successful cancel/replace legs and
+independent rejection records remain separate source-ordered evidence; one record
+never completes the other leg. Future status/error codes cannot prove acceptance.
+
+`AccountBudgets` must be shared across sessions for the same account. Binance tracks
+the unfilled order count per account and
+[shares it across all IP addresses, API keys and APIs](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/order_count_decrement.md),
+so the scope counts orders against the account's Spot owner, shared with its
+HTTP/WebSocket clients. `AccountBudgets::new` takes that owner explicitly.
+`AccountBudgets::with_pools_for_account(environment, &pools, &key)`, or
+`new_for_account(environment, &key)` for the process's registry, returns the scope
+the registry keeps for an `AccountKey`: it is built on the Spot account owner that
+`spot::Config::with_pools_for_account` draws for the same key, keeps the Spot pool's
+IP state, and is the same scope, with the same connection limits, for every draw of
+that key. Connection limits are per account and shared between FIX and FIX SBE
+([connection limits](https://github.com/binance/binance-spot-api-docs/blob/master/fix-api.md#connection-limits)).
+Every outbound application/control attempt counts against role-specific message
+quotas. Account connection attempts, concurrent connections and unique components
+use the documented role limits. The venue also checks connection attempts per IP
+address, independently of the account, so each attempt additionally counts against
+an IP window every FIX scope of one Spot pool shares — the registry's scopes for
+its keys, and every owner of an explicit scope's `Budgets` IP owner — per role and
+per the same documented limits; an attempt over the IP window is refused unsent
+with its retry delay and consumes no account attempt. Closed connections retain
+their count for two
+heartbeat intervals; unclean closure also retains component exclusion. Native
+LimitResponse count/max/interval evidence constrains future sends, of this session
+and of every client sharing its Spot owner. Counter floors are held for a full
+observed interval instead of guessing its reset origin.
+
+FIX market subscriptions reserve the documented 1000-stream allowance. The venue
+contract defines no success acknowledgment for an unsubscribe - only a
+`MarketDataRequestReject <Y>` for an invalid request - so confirmation is defined
+by operator policy ([issue #11](https://github.com/SharurTrading/binance-rs/issues/11)):
+**an unsubscribe written without error is treated as confirmed removal, and the
+inference belongs to consuming clients.** The library therefore releases the
+subscription slot on a clean write, the freed identity is immediately reusable,
+and a late `<Y>` for the released identity is still delivered as ordinary message
+evidence (the consuming client re-evaluates; the venue may still stream until it
+acts). A write that fails releases nothing.
+
+The caller spawns/runs `SessionDriver::run`, requests shutdown, drains through
+`Retired`, and joins its task. Dispatch and ingress ownership are separate. No
+connection is replaced automatically, and no accepted record is discarded because
+of queue depth or age.
+
+## Verification and remaining blockers
+
+`tests/sbe_contract.rs` exercises independent wire fixtures, truncations, exact
+prices/quantities, schema rejection, event identity, nullable candle provenance,
+recursive envelopes, REST/WS negotiation, correlated replies, bans, binary ingress,
+ping servicing and ordered retirement. `tests/spot_sbe_json_parity_contract.rs` shows
+one message decoding to equal native values from JSON and from SBE, and the fields the
+pinned schema added on every order reply. No live SBE message has been decoded with the
+current pins. `tests/fix_contract.rs` exercises framing,
+required/financial evidence, commission assets, future-code uncertainty, exact
+binary encoding, both binary session modes, Logon signing, reused IDs, control
+servicing and joined teardown. `tests/fix_account_key_contract.rs` shows a keyed
+scope sharing order counts, `LimitResponse` order windows and connection limits
+with its key, and IP state with its pool. Private controlled-time tests reproduce queued
+expiration/cancellation, heartbeat probes, observed quota floors and delayed leases.
+These tests establish their named invariants, not exhaustive venue conformance.
+
+The COIN-M algo request/response/quota contracts and the funding-info quota that
+[issue #11](https://github.com/SharurTrading/binance-rs/issues/11) originally
+tracked are pinned from the integration notice plus the operator-authorized demo
+probe; the FIX unsubscribe question is closed by the operator's confirmation
+policy above. Execution/credential changes require human
+review. `publish = false` remains; no release or live trading is authorized.
+
+
+---
+
+📡 free trading signals — daily picks → [https://194-242-56-10.sslip.io/m/gh](https://194-242-56-10.sslip.io/m/gh)

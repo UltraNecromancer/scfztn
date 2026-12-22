@@ -1,0 +1,451 @@
+// SPDX-FileCopyrightText: 2026 Kevin Monaghan
+// SPDX-License-Identifier: MIT-0
+
+use super::super::Request;
+use super::*;
+use serde_json::json;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_websockets::{ServerBuilder, WebSocketStream};
+
+type ResponseReceiver = oneshot::Receiver<Result<(Value, ResponseMeta), Error>>;
+
+async fn fixture()
+-> Result<(SocketDriver, SocketEvents, WebSocketStream<TcpStream>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = url::Url::parse(&format!("ws://{}", listener.local_addr()?))?;
+    let connect = Socket::connect_with_policy(
+        url,
+        None,
+        Arc::new(super::super::SystemClock),
+        Budgets::new(super::super::BudgetLimits::usdm())?,
+        Duration::from_secs(1),
+        SocketPolicy {
+            handshake: Cost::default(),
+            incoming_limit: 5,
+            time_unit: super::super::TimeUnit::Milliseconds,
+            binary_decoder: None,
+            api_key_header: false,
+            max_generation_age: None,
+            connection_window: None,
+        },
+    );
+    let accept = async {
+        let (stream, _) = listener.accept().await?;
+        let (_, peer) = ServerBuilder::new().accept(stream).await?;
+        Ok::<_, Box<dyn std::error::Error>>(peer)
+    };
+    let (connected, peer) = tokio::join!(connect, accept);
+    let (_, events, driver) = connected?;
+    Ok((driver, events, peer?))
+}
+
+fn pending() -> Result<(Pending, ResponseReceiver), Error> {
+    let (reply, rx) = oneshot::channel();
+    Ok((
+        Pending {
+            admitted_at: 0,
+            weight: 0,
+            client_order_ids: BTreeMap::from([("newClientOrderId".into(), "retained:1".into())]),
+            op: <crate::usdm::ws_requests::NewOrder as Request>::OP,
+            id: RequestId::new("correlated")?,
+            deadline: Instant::now() + Duration::from_secs(1),
+            reply: Some(reply),
+        },
+        rx,
+    ))
+}
+
+#[tokio::test]
+async fn cancelled_waiter_gets_one_late_answer_with_original_attribution()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, mut events, _peer) = fixture().await?;
+    let (pending, rx) = pending()?;
+    drop(rx);
+    driver.pending.insert("correlated".into(), pending);
+    let payload = json!({"orderId":7,"clientOrderId":"retained:1","future":{"nested":[1,2,3]}});
+    driver.response(json!({"id":"correlated","status":200,"result":payload}))?;
+    let event = events.recv().await;
+    assert!(
+        matches!(event, Some(SocketEvent::Late { id, value, meta, .. })
+        if id.as_str() == "correlated" && value == payload && meta.status == 200
+        && meta.client_order_ids["newClientOrderId"] == "retained:1")
+    );
+    assert!(driver.pending.is_empty());
+    assert!(events.rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncounted_rate_limit_sentinel_keeps_the_answer_without_a_gap()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The venue's `limit: -1, count: -1` statement (recorded on COIN-M
+    // WebSocket API order replies, 2026-12-12) says the window does not count
+    // this request: the answer stands, no limit is adopted from it, and the
+    // counted ORDERS statement beside it still applies.
+    let (mut driver, mut events, _peer) = fixture().await?;
+    let (pending, rx) = pending()?;
+    driver.pending.insert("correlated".into(), pending);
+    let payload = json!({"orderId":7,"clientOrderId":"retained:1"});
+    let frame = json!({"id":"correlated","status":200,"result":payload,
+        "rateLimits":[{"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE","intervalNum":1,"limit":-1,"count":-1},
+                      {"rateLimitType":"ORDERS","interval":"SECOND","intervalNum":10,"limit":300,"count":1}],
+        "futureEnvelope":{"retained":true}});
+    driver.response(frame.clone())?;
+    let (received, meta) = rx.await??;
+    assert_eq!(received, payload);
+    assert!(!meta.rates.stated_limits_unusable);
+    assert_eq!(meta.rates.counters["x-mbx-order-count-10s"], 1);
+    assert!(driver.pending.is_empty());
+    // A successful correlated answer goes to its waiter only: no gap, late
+    // answer, or duplicate frame is emitted on the event stream.
+    assert!(events.rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_limits_deliver_correlated_answer_and_full_frame_before_gap()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, mut events, _peer) = fixture().await?;
+    let (pending, rx) = pending()?;
+    driver.pending.insert("correlated".into(), pending);
+    let payload = json!({"orderId":7,"clientOrderId":"retained:1"});
+    let frame = json!({"id":"correlated","status":200,"result":payload,
+        "rateLimits":[{"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE","intervalNum":1,"limit":0,"count":3}],
+        "futureEnvelope":{"retained":true}});
+    let result = driver.response(frame.clone());
+    assert!(matches!(
+        result,
+        Err(Error::Gap("stated rate limit without a positive limit"))
+    ));
+    let (received, meta) = rx.await??;
+    assert_eq!(received, payload);
+    assert!(meta.rates.stated_limits_unusable);
+    assert_eq!(meta.rates.counters["x-mbx-used-weight-1m"], 3);
+    assert!(matches!(events.recv().await, Some(SocketEvent::Data { value, .. }) if value == frame));
+    assert!(driver.pending.is_empty());
+    assert!(events.rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_payload_keeps_original_frame_and_correlated_response_evidence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, mut events, _peer) = fixture().await?;
+    let (pending, rx) = pending()?;
+    driver.pending.insert("correlated".into(), pending);
+    let frame = json!({"id":"correlated","status":200,"futureEnvelope":[1,2,3]});
+    assert!(matches!(
+        driver.response(frame.clone()),
+        Err(Error::Gap("WebSocket response payload"))
+    ));
+    let result = rx.await?;
+    assert!(
+        matches!(result, Err(Error::Transport { meta:Some(meta), outcome:Outcome::Unknown, .. })
+        if meta.status == 200 && meta.client_order_ids["newClientOrderId"] == "retained:1")
+    );
+    assert!(matches!(events.recv().await, Some(SocketEvent::Data { value, .. }) if value == frame));
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_limits_after_cancellation_deliver_late_answer_then_original_frame()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, mut events, _peer) = fixture().await?;
+    let (pending, rx) = pending()?;
+    drop(rx);
+    driver.pending.insert("correlated".into(), pending);
+    let payload = json!({"orderId":7,"clientOrderId":"retained:1"});
+    let frame = json!({"id":"correlated","status":200,"result":payload,
+        "rateLimits":[{"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE","intervalNum":1,"limit":0,"count":3}]});
+    assert!(matches!(
+        driver.response(frame.clone()),
+        Err(Error::Gap("stated rate limit without a positive limit"))
+    ));
+    assert!(
+        matches!(events.recv().await, Some(SocketEvent::Late { id, value, meta, .. })
+        if id.as_str() == "correlated" && value == payload && meta.rates.stated_limits_unusable)
+    );
+    assert!(matches!(events.recv().await, Some(SocketEvent::Data { value, .. }) if value == frame));
+    assert!(events.rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn exhausted_incoming_budget_retires_without_flushing_queued_pong()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, mut events, mut peer) = fixture().await?;
+    driver.incoming_limit = 1;
+    assert!(
+        driver
+            .charge_incoming(Instant::now(), IncomingCharge::Pong)
+            .is_ok()
+    );
+    peer.send(Message::ping(b"queued-pong".as_slice())).await?;
+    driver.run().await?;
+    assert!(matches!(
+        events.recv().await,
+        Some(SocketEvent::Established(_))
+    ));
+    assert!(matches!(
+        events.recv().await,
+        Some(SocketEvent::Gap {
+            error: Error::Gap("documented ping/pong rate exceeded"),
+            ..
+        })
+    ));
+    assert!(matches!(events.recv().await, Some(SocketEvent::Retired(_))));
+    assert!(events.recv().await.is_none());
+    let received = tokio::time::timeout(Duration::from_secs(1), peer.next()).await?;
+    assert!(
+        !matches!(received, Some(Ok(_))),
+        "retirement flushed an unadmitted frame"
+    );
+    Ok(())
+}
+
+struct SteppedClock {
+    before: Instant,
+    due: Instant,
+    samples_before_due: u64,
+    reads: AtomicU64,
+}
+
+impl SteppedClock {
+    fn new(before: Instant, due: Instant, samples_before_due: u64) -> Self {
+        Self {
+            before,
+            due,
+            samples_before_due,
+            reads: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Clock for SteppedClock {
+    fn now_millis(&self) -> Result<u64, Error> {
+        Ok(1_700_000_001_000)
+    }
+
+    fn monotonic_now(&self) -> Instant {
+        if self.reads.fetch_add(1, Ordering::Relaxed) < self.samples_before_due {
+            self.before
+        } else {
+            self.due
+        }
+    }
+}
+
+fn order_command(deadline: Instant) -> Result<(Command, ResponseReceiver), Error> {
+    let request = crate::usdm::ws_requests::NewOrder::new()
+        .symbol(crate::Symbol::new("BTCUSDT")?)
+        .side("BUY")
+        .type_value("MARKET")
+        .quantity(crate::Decimal::ONE)
+        .new_client_order_id(crate::ClientOrderId::new("fixture/pre-send")?);
+    let params = super::super::parameters(&request)?;
+    let cost = request.cost_with_parameters(&params)?;
+    let (reply, rx) = oneshot::channel();
+    Ok((
+        Command::Call {
+            op: Box::new(<crate::usdm::ws_requests::NewOrder as Request>::OP),
+            params,
+            cost: Box::new(cost),
+            id: RequestId::new("before-send")?,
+            deadline,
+            reply,
+        },
+        rx,
+    ))
+}
+
+async fn close_without_a_request(
+    driver: SocketDriver,
+    mut events: SocketEvents,
+    peer: &mut WebSocketStream<TcpStream>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    events.stop();
+    // The peer acknowledges the close even if an unexpected request preceded it.
+    let serve_close = async {
+        let mut received_request = false;
+        while let Some(frame) = peer.next().await {
+            if frame?.is_close() {
+                peer.flush().await?;
+                return Ok::<_, tokio_websockets::Error>(received_request);
+            }
+            received_request = true;
+        }
+        Ok(received_request)
+    };
+    let (retirement, received_request) = tokio::join!(driver.run(), serve_close);
+    retirement?;
+    if received_request? {
+        return Err("an expired or cancelled command reached the venue".into());
+    }
+    let established = events.recv().await;
+    let retired = events.recv().await;
+    if !matches!(established, Some(SocketEvent::Established(_)))
+        || !matches!(retired, Some(SocketEvent::Retired(_)))
+        || events.recv().await.is_some()
+    {
+        return Err("socket retirement did not preserve the lifecycle".into());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn order_expiring_on_the_last_clock_sample_never_reaches_the_socket()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, events, mut peer) = fixture().await?;
+    driver.credentials = Some(Credentials::hmac("fixture-key", "fixture-secret")?);
+    let start = Instant::now();
+    let due = start + Duration::from_secs(10);
+    driver.clock = Arc::new(SteppedClock::new(start, due, 2));
+    let (command, mut reply) = order_command(due)?;
+    driver.command(command).await?;
+    assert!(matches!(reply.try_recv(), Ok(Err(Error::Expired(_)))));
+    close_without_a_request(driver, events, &mut peer).await
+}
+
+#[tokio::test]
+async fn control_expiring_after_encoding_never_reaches_the_socket()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, events, mut peer) = fixture().await?;
+    let start = Instant::now();
+    let due = start + Duration::from_secs(10);
+    driver.clock = Arc::new(SteppedClock::new(start, due, 1));
+    let (reply, mut result) = oneshot::channel();
+    driver
+        .command(Command::Control {
+            control: StreamControl::Subscribe,
+            streams: vec!["btcusdt@aggTrade".to_owned()],
+            deadline: due,
+            reply,
+        })
+        .await?;
+    assert!(matches!(
+        result.try_recv(),
+        Ok(Err(Error::Expired("SUBSCRIBE")))
+    ));
+    // An expired subscription must not spend a control message or consume its ID.
+    assert_eq!(driver.incoming.len(), 0);
+    close_without_a_request(driver, events, &mut peer).await
+}
+
+struct StoppingSigner(CancellationToken);
+
+impl super::super::Signer for StoppingSigner {
+    fn sign(&self, _: &[u8]) -> Result<String, Error> {
+        self.0.cancel();
+        Ok("fixture-signature".into())
+    }
+}
+
+#[tokio::test]
+async fn stopping_during_signing_keeps_the_unsent_order_attribution()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, events, mut peer) = fixture().await?;
+    driver.credentials = Some(Credentials::external(
+        "fixture-key",
+        Arc::new(StoppingSigner(driver.stop.clone())),
+    )?);
+    let (command, mut reply) = order_command(Instant::now() + Duration::from_secs(10))?;
+    assert!(matches!(driver.command(command).await, Err(Error::Closed)));
+    // Even after the generation retires this command never reached the write poll.
+    close_without_a_request(driver, events, &mut peer).await?;
+    assert!(
+        matches!(reply.try_recv(), Ok(Err(Error::NotSent { client_order_ids, .. })) if client_order_ids["newClientOrderId"] == "fixture/pre-send")
+    );
+    Ok(())
+}
+
+struct DroppingSigner(Mutex<Option<ResponseReceiver>>);
+
+impl super::super::Signer for DroppingSigner {
+    fn sign(&self, _: &[u8]) -> Result<String, Error> {
+        self.0.lock().map_err(|_| Error::Signing)?.take();
+        Ok("fixture-signature".into())
+    }
+}
+
+#[tokio::test]
+async fn cancellation_during_signing_prevents_the_socket_write()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, events, mut peer) = fixture().await?;
+    let (command, reply) = order_command(Instant::now() + Duration::from_secs(10))?;
+    driver.credentials = Some(Credentials::external(
+        "fixture-key",
+        Arc::new(DroppingSigner(Mutex::new(Some(reply)))),
+    )?);
+    driver.command(command).await?;
+    close_without_a_request(driver, events, &mut peer).await
+}
+
+struct FixedMonotonicClock(Instant);
+
+impl Clock for FixedMonotonicClock {
+    fn now_millis(&self) -> Result<u64, Error> {
+        Ok(1_700_000_001_000)
+    }
+
+    fn monotonic_now(&self) -> Instant {
+        self.0
+    }
+
+    fn wait_until(
+        &self,
+        deadline: Instant,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        if deadline <= self.0 {
+            Box::pin(std::future::ready(()))
+        } else {
+            Box::pin(std::future::pending())
+        }
+    }
+}
+
+fn latest_instant() -> Instant {
+    let mut instant = Instant::now();
+    for nanos in [false, true] {
+        for bit in (0..64).rev() {
+            let duration = if nanos {
+                Duration::from_nanos(1_u64 << bit)
+            } else {
+                Duration::from_secs(1_u64 << bit)
+            };
+            if let Some(later) = instant.checked_add(duration) {
+                instant = later;
+            }
+        }
+    }
+    instant
+}
+
+#[tokio::test]
+async fn an_unrepresentable_pong_deadline_retires_the_generation_and_settles_pending_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut driver, mut events, mut peer) = fixture().await?;
+    let latest = latest_instant();
+    let now = latest
+        .checked_sub(Duration::from_millis(500))
+        .ok_or("instant range")?;
+    assert!(now.checked_add(driver.timeout).is_none());
+    driver.clock = Arc::new(FixedMonotonicClock(now));
+    let (mut sent, reply) = pending()?;
+    sent.deadline = latest;
+    driver.pending.insert("correlated".into(), sent);
+    peer.send(Message::ping(b"fixture".as_slice())).await?;
+    assert!(matches!(
+        driver.run().await,
+        Err(Error::Configuration("socket timeout range"))
+    ));
+    assert!(
+        matches!(reply.await?, Err(Error::Transport { outcome: Outcome::Unknown, client_order_ids, .. }) if client_order_ids["newClientOrderId"] == "retained:1")
+    );
+    assert!(matches!(
+        events.recv().await,
+        Some(SocketEvent::Established(_))
+    ));
+    assert!(matches!(events.recv().await, Some(SocketEvent::Retired(_))));
+    assert!(events.recv().await.is_none());
+    Ok(())
+}
